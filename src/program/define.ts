@@ -917,9 +917,18 @@ function snapshot(
     if (!isArrayLength(len)) return INVALID_VALUE;
     const copy: unknown[] = new Array(len);
     copies.set(value, copy);
-    for (let index = 0; index < len; index++)
-      if (Object.hasOwn(value, index))
-        copy[index] = snapshot(value[index], copies);
+    for (let index = 0; index < len; index++) {
+      const desc = Object.getOwnPropertyDescriptor(value, index);
+      if (!desc) continue;
+      if ("value" in desc)
+        copy[index] = snapshot(Reflect.get(value, index), copies);
+      else
+        Object.defineProperty(copy, index, {
+          get: undefined,
+          enumerable: desc.enumerable,
+          configurable: true,
+        });
+    }
     return copy;
   }
   // Plain and foreign-realm records become null-prototype copies; class

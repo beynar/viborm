@@ -1187,6 +1187,8 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
       { ...richPlan, choices: [["c", 0, { hasSome: "bad" }]] },
       { ...richPlan, choices: [["c", 0, { unknown: 1 }]] },
       { ...richPlan, statements: [[{ g: 999 }]] },
+      { ...richPlan, statements: [[{ i: 0, g: 7 }]], guards: [] },
+      { ...richPlan, restore: [{ s: [{ e: 0, g: 7 }] }] },
       {
         ...richPlan,
         statements: [["SELECT 1"], [{ g: 0 }]],
@@ -1661,6 +1663,66 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
         })
       ).rejects.toThrow(ProgramError);
     }
+
+    // Inherited `sql` on own `{ check: "0" }` executes own `check` (fails GUARD_FAILED), NEVER inherited `sql`
+    const inheritedGuard = Object.assign(Object.create({ sql: "SELECT 1" }), {
+      check: "0",
+      message: "stored-own-check",
+    }) as StoredGuard;
+    const inhErr = await runner
+      .many([["countAll"]], { guard: inheritedGuard })
+      .catch((e) => e);
+    expect(isProgramError(inhErr)).toBe(true);
+    if (isProgramError(inhErr)) {
+      expect(inhErr.code).toBe("GUARD_FAILED");
+      expect(inhErr.message).toBe("stored-own-check");
+    }
+
+    // `save` and array `saveMany` with `{ plan: body }` wrapper preserve explicit `meta` and `revision`!
+    const wrappedMeta: Meta = {
+      nested: { defaultId: "kept-meta" },
+      tags: ["w"],
+    };
+    await pub.save(
+      "wrappedSave",
+      { plan: countAll.plan },
+      { meta: wrappedMeta, revision: "w-rev" }
+    );
+    await pub.saveMany([
+      {
+        hash: "wrappedArr",
+        plan: { plan: countAll.plan },
+        meta: wrappedMeta,
+        revision: "w-arr",
+      },
+    ]);
+    const rWrapped = await runner.resolve("wrappedSave");
+    const rWrappedArr = await runner.resolve("wrappedArr");
+    expect(rWrapped!.meta).toEqual(wrappedMeta);
+    expect(rWrapped!.revision).toBe("w-rev");
+    expect(rWrappedArr!.meta).toEqual(wrappedMeta);
+    expect(rWrappedArr!.revision).toBe("w-arr");
+
+    // Own `__proto__` key in JSON metadata is preserved as an own frozen data property without prototype pollution!
+    const protoMeta = JSON.parse('{"__proto__":{"polluted":true},"ok":1}');
+    const protoRunner = stored<Record<string, typeof countAll>, unknown>(
+      sqliteSender,
+      { scope: "astra-proto", cache: programCache() }
+    );
+    await protoRunner.save("protoHash", countAll, { meta: protoMeta });
+    const protoResolved = await protoRunner.resolve("protoHash");
+    const metaObj = protoResolved!.meta as Record<string, unknown>;
+    expect(Object.hasOwn(metaObj, "__proto__")).toBe(true);
+    expect(Object.getPrototypeOf(metaObj)).toBe(Object.prototype);
+    expect((metaObj as { polluted?: unknown }).polluted).toBeUndefined();
+    expect(
+      Object.getOwnPropertyDescriptor(metaObj, "__proto__")!.value
+    ).toEqual({ polluted: true });
+    expect(
+      Object.isFrozen(
+        Object.getOwnPropertyDescriptor(metaObj, "__proto__")!.value
+      )
+    ).toBe(true);
 
     // 6. `verifyActive` runs BEFORE caller guards: stale cache is detected, evicted, and refreshed first!
     const staleCache = programCache();

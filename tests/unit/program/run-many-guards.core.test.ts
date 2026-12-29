@@ -948,5 +948,21 @@ describe("conditional PG vector restore, rollback safety, and sender compatibili
     expect(
       await sqliteDb.account.findUnique({ where: { id: "must-not-persist" } })
     ).toBeNull();
+
+    // Inherited `sql` on a declarative `{ check: "0" }` guard must NEVER override own `check`
+    const inheritedSqlGuard = Object.assign(
+      Object.create({ sql: "SELECT 1" }),
+      { check: "0", message: "own-check-failed" }
+    ) as BatchGuard;
+    const inheritedErr = await runMany(
+      sqliteSender,
+      [[define(sqliteDb, ({ db }) => db.account.count()).plan]],
+      { guard: inheritedSqlGuard }
+    ).catch((e) => e);
+    expect(isProgramError(inheritedErr)).toBe(true);
+    if (isProgramError(inheritedErr)) {
+      expect(inheritedErr.code).toBe("GUARD_FAILED");
+      expect(inheritedErr.message).toBe("own-check-failed");
+    }
   });
 });

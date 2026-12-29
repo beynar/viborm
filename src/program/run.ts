@@ -255,15 +255,33 @@ export function normalizeBatchGuard(item: unknown, index: number): BatchGuard {
     refuseInput(`guard[${index}].isFailure`, "is only valid on 'sql' guards");
   if (hasSql && isFailure !== undefined && typeof isFailure !== "function")
     refuseInput(`guard[${index}].isFailure`, "expects a function");
-  return item as BatchGuard;
+  return hasSql
+    ? {
+        sql: text,
+        ...(params !== undefined && { params }),
+        ...(message !== undefined && { message }),
+        ...(tag !== undefined && { tag }),
+        ...(isFailure !== undefined && {
+          isFailure: isFailure as (error: unknown) => boolean,
+        }),
+      }
+    : {
+        check: text,
+        ...(params !== undefined && { params }),
+        ...(message !== undefined && { message }),
+        ...(tag !== undefined && { tag }),
+      };
 }
 
 function normalizeBatchGuards(
   given: RunManyOptions["guard"]
-): readonly BatchGuard[] {
+): readonly { readonly clean: BatchGuard; readonly origin: BatchGuard }[] {
   if (given === undefined) return [];
   const list = Array.isArray(given) ? given : [given];
-  return mapOwn(list, normalizeBatchGuard);
+  return mapOwn(list, (item, index) => ({
+    clean: normalizeBatchGuard(item, index),
+    origin: item as BatchGuard,
+  }));
 }
 
 function preambleQueryOf(
@@ -367,20 +385,20 @@ export async function runManyWithProof(
   const sendTarget = sendTargetOf(send)?.target;
   const mergedGuards: MergedGuard[] = [];
   const rawGuards: RawGuardEntry[] = [];
-  for (const [index, guard] of preambleGuards.entries()) {
-    if ("check" in guard && guard.check !== undefined) {
+  for (const [index, { clean, origin }] of preambleGuards.entries()) {
+    if ("check" in clean && clean.check !== undefined) {
       mergedGuards.push({
         batchGuard: true,
         index,
-        guard,
-        message: guard.message ?? "Batch guard failed.",
-        tag: guard.tag,
+        guard: origin,
+        message: clean.message ?? "Batch guard failed.",
+        tag: clean.tag,
       });
     } else {
       mergedGuards.push(undefined);
       rawGuards.push({
         index,
-        guard: guard as Extract<BatchGuard, { readonly sql: string }>,
+        guard: clean as Extract<BatchGuard, { readonly sql: string }>,
       });
     }
   }
@@ -459,8 +477,8 @@ export async function runManyWithProof(
     unsupported(
       "Cannot combine write plans with decoder-only required or read-gated read plans in runMany; combine them in one multi-step define() program so failures roll back writes atomically."
     );
-  const combinedBatch: SendQuery[] = preambleGuards.map((guard, index) =>
-    preambleQueryOf(guard, dialect!, index)
+  const combinedBatch: SendQuery[] = preambleGuards.map(({ clean }, index) =>
+    preambleQueryOf(clean, dialect!, index)
   );
   const slices: (readonly [start: number, end: number])[] = [];
   for (const [index, call] of calls.entries()) {

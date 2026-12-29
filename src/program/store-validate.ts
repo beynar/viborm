@@ -99,13 +99,32 @@ function isConditionTest(value: unknown): boolean {
   return key === "equals" || key === "has";
 }
 
+const FRAG_KEYS: Readonly<Record<string, readonly string[]>> = {
+  p: ["p"],
+  i: ["i"],
+  e: ["e", "w"],
+  g: ["g"],
+  t: ["t"],
+  o: ["o", "y", "n"],
+  c: ["c", "b"],
+};
+
 export function deepFreezeClone<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value))
     return Object.freeze(value.map(deepFreezeClone)) as unknown as T;
   const copy: Record<string, unknown> = {};
-  for (const key of Object.keys(value))
-    copy[key] = deepFreezeClone((value as Record<string, unknown>)[key]);
+  for (const key of Object.keys(value)) {
+    const cloned = deepFreezeClone((value as Record<string, unknown>)[key]);
+    if (key === "__proto__")
+      Object.defineProperty(copy, key, {
+        value: cloned,
+        enumerable: true,
+        writable: false,
+        configurable: false,
+      });
+    else copy[key] = cloned;
+  }
   return Object.freeze(copy) as T;
 }
 
@@ -416,13 +435,16 @@ export function validatePlanBody(
       if (typeof frag === "string") continue;
       ok(isRecord(frag), "fragment must be a string or object.");
       const f = frag as Record<string, unknown>;
-      if ("p" in f || "i" in f || "e" in f) {
+      const keys = Object.keys(f);
+      const kind = keys.find((k) => Object.hasOwn(FRAG_KEYS, k));
+      ok(
+        kind !== undefined && keys.every((k) => FRAG_KEYS[kind]!.includes(k)),
+        "unrecognized or ambiguous fragment shape."
+      );
+      if (kind === "p" || kind === "i" || kind === "e") {
+        ok(inRange(f[kind], bindCount), "fragment bind index out of range.");
         ok(
-          inRange("p" in f ? f.p : "i" in f ? f.i : f.e, bindCount),
-          "fragment bind index out of range."
-        );
-        ok(
-          !("e" in f) ||
+          kind !== "e" ||
             f.w === undefined ||
             (Array.isArray(f.w) &&
               f.w.length === 2 &&
@@ -430,30 +452,30 @@ export function validatePlanBody(
               typeof f.w[1] === "string"),
           "invalid list wrapper 'w'."
         );
-      } else if ("g" in f) {
+      } else if (kind === "g") {
         ok(
           stmtIndex !== undefined &&
             inRange(f.g, guardOwners.length) &&
             guardOwners[f.g] === stmtIndex,
           "guard ref 'g' out of range or mismatched statement."
         );
-      } else if ("t" in f) {
+      } else if (kind === "t") {
         ok(inRange(f.t, choiceCount), "choice ref 't' out of range.");
-      } else if ("o" in f) {
+      } else if (kind === "o") {
         ok(inRange(f.o, choiceCount), "choice ref 'o' out of range.");
         checkFragments(f.y, stmtIndex, depth + 1);
         ok(
           f.n === undefined || typeof f.n === "string",
           "fragment 'n' must be a string."
         );
-      } else if ("c" in f) {
+      } else {
         ok(
           inRange(f.c, choiceCount) && isRecord(f.b),
           "invalid choice branch fragment."
         );
         for (const arm of Object.values(f.b as Record<string, unknown>))
           checkFragments(arm, stmtIndex, depth + 1);
-      } else fail("unrecognized fragment shape.");
+      }
     }
   };
 

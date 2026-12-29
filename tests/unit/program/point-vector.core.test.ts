@@ -1051,6 +1051,31 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
     if (isProgramError(getterErr)) expect(getterErr.code).toBe("INVALID_INPUT");
     expect(getterInvoked).toBe(false);
 
+    // `.with({ q: withGetter })` on a server vector NEVER invokes the getter during binding or execution
+    const serverVecProg = define(
+      pgDb,
+      { server: { q: { type: "vector", dimension: 3 } } },
+      ({ db, server }) =>
+        db.place.findMany({
+          where: { embedding: server.q },
+          select: { id: true },
+        })
+    );
+    let serverGetterInvoked = false;
+    const serverWithGetter = [1, 2, 3];
+    Object.defineProperty(serverWithGetter, 1, {
+      get() {
+        serverGetterInvoked = true;
+        return 2;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    const boundServerVec = serverVecProg.with({ q: serverWithGetter });
+    expect(serverGetterInvoked).toBe(false);
+    await expect(boundServerVec()).rejects.toThrow();
+    expect(serverGetterInvoked).toBe(false);
+
     // Sparse array hole refused
     // biome-ignore lint/suspicious/noSparseArray: intentional sparse array test
     const sparse = [1, , 3] as number[];

@@ -700,14 +700,14 @@
       "path": "node_modules/.cache/viborm-size/program-run-all.mjs",
       "limit": "18.5 kB",
       "gzip": true,
-      "message": "The whole entry viborm/program/run: the runner, runMany, BatchGuard, rollback/COMMIT isolation, its errors and the send helpers of its five clients. Measured 18.32 kB gzipped (raised from 16 kB to 18.5 kB for v3 point/vector codecs and multi-statement guarded runMany; pending owner ceiling approval)."
+      "message": "The whole entry viborm/program/run: the runner, runMany, BatchGuard, rollback/COMMIT isolation, its errors and the send helpers of its five clients. Measured 18.39 kB gzipped (raised from 16 kB to 18.5 kB for v3 point/vector codecs and multi-statement guarded runMany; pending owner ceiling approval)."
     },
     {
       "name": "program store (viborm/program/store)",
       "path": "node_modules/.cache/viborm-size/program-store.mjs",
       "limit": "28.5 kB",
       "gzip": true,
-      "message": "viborm/program/store as a Worker on Neon HTTP bundles it: stored(), programCache(), SQL DDL/DML, Web Crypto HKDF+AES-256-GCM+AAD envelope, exhaustive PlanBody validator, and neonHttpSend with zero ORM/schema/client/adapter deps. Measured 27.90 kB gzipped."
+      "message": "viborm/program/store as a Worker on Neon HTTP bundles it: stored(), programCache(), SQL DDL/DML, Web Crypto HKDF+AES-256-GCM+AAD envelope, exhaustive PlanBody validator, and neonHttpSend with zero ORM/schema/client/adapter deps. Measured 28.02 kB gzipped."
     },
     {
       "name": "identifier generators only",

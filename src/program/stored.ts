@@ -344,7 +344,7 @@ function normalizeSaveEntries<TMeta>(
   const seen = new Set<string>();
   const push = (
     hash: unknown,
-    item: ProgramOrPlan | StoredSaveInput<TMeta>,
+    programOrPlan: ProgramOrPlan,
     explicitRevision?: unknown,
     explicitMeta?: TMeta
   ) => {
@@ -363,9 +363,9 @@ function normalizeSaveEntries<TMeta>(
     );
     out.push({
       hash: validHash,
-      programOrPlan: isSaveInputObject(item) ? item.plan : item,
+      programOrPlan,
       revision: rev,
-      meta: isSaveInputObject(item) ? item.meta : explicitMeta,
+      meta: explicitMeta,
     });
   };
   if (Array.isArray(entries)) {
@@ -385,12 +385,9 @@ function normalizeSaveEntries<TMeta>(
   } else if (isRecord(entries)) {
     for (const [hash, item] of Object.entries(entries)) {
       if (item === undefined) continue;
-      push(
-        hash,
-        item,
-        isSaveInputObject(item) ? item.revision : undefined,
-        isSaveInputObject(item) ? item.meta : undefined
-      );
+      if (isSaveInputObject(item))
+        push(hash, item.plan, item.revision, item.meta);
+      else push(hash, item);
     }
   } else {
     throw new ProgramError(
@@ -424,8 +421,8 @@ function normalizeStoredGuards(
   if (given === undefined) return [];
   const list = Array.isArray(given) ? given : [given];
   return mapOwn(list, (item, index) => {
-    const validated = normalizeBatchGuard(item, index);
-    const hasSql = "sql" in validated && validated.sql !== undefined;
+    const guard = normalizeBatchGuard(item, index);
+    const hasSql = "sql" in guard && guard.sql !== undefined;
     const retryOnStale = Object.hasOwn(item, "retryOnStale")
       ? (item as Record<string, unknown>).retryOnStale
       : undefined;
@@ -441,26 +438,6 @@ function normalizeStoredGuards(
           `guard[${index}].retryOnStale expects a boolean.`
         );
     }
-    const guard: BatchGuard = hasSql
-      ? {
-          sql: validated.sql!,
-          ...(validated.params !== undefined && { params: validated.params }),
-          ...(validated.message !== undefined && {
-            message: validated.message,
-          }),
-          ...(validated.tag !== undefined && { tag: validated.tag }),
-          ...(validated.isFailure !== undefined && {
-            isFailure: validated.isFailure,
-          }),
-        }
-      : {
-          check: validated.check!,
-          ...(validated.params !== undefined && { params: validated.params }),
-          ...(validated.message !== undefined && {
-            message: validated.message,
-          }),
-          ...(validated.tag !== undefined && { tag: validated.tag }),
-        };
     return { guard, retryOnStale: retryOnStale === true };
   });
 }
