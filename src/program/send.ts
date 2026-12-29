@@ -24,6 +24,8 @@ import type { ProgramTarget, Send, SendQuery, SendResult } from "./types";
 export interface SendTargetInfo {
   readonly dialect: WireDialect;
   readonly target: ProgramTarget;
+  /** Underlying client/pool/database handle used for default cache isolation. */
+  readonly backing?: object;
 }
 
 const sendTargets = new WeakMap<Send, SendTargetInfo>();
@@ -44,9 +46,10 @@ const markCommitError = (error: unknown): never => {
 export const taggedSend = (
   send: Send,
   dialect: WireDialect,
-  target: ProgramTarget
+  target: ProgramTarget,
+  backing?: object
 ): Send => {
-  sendTargets.set(send, { dialect, target });
+  sendTargets.set(send, { dialect, target, backing });
   return send;
 };
 
@@ -150,7 +153,8 @@ export function d1Send(db: D1Client): Send {
       }));
     },
     "sqlite",
-    "d1"
+    "d1",
+    db
   );
 }
 
@@ -220,7 +224,8 @@ export function pgSend(client: PgPool | PgConnection | PGliteClient): Send {
         }
       },
       "postgresql",
-      "pg"
+      "pg",
+      client
     );
   }
   return taggedSend(
@@ -245,7 +250,8 @@ export function pgSend(client: PgPool | PgConnection | PGliteClient): Send {
       }
     ),
     "postgresql",
-    "pg"
+    "pg",
+    client
   );
 }
 
@@ -281,7 +287,8 @@ export function neonHttpSend(sql: NeonClient, types: PgTypes): Send {
         : sql.transaction(queries);
     },
     "postgresql",
-    "pg"
+    "pg",
+    sql
   );
 }
 
@@ -326,7 +333,8 @@ export function sqliteSend(db: SQLiteClient): Send {
       }
     },
     "sqlite",
-    "sqlite"
+    "sqlite",
+    db
   );
 }
 
@@ -384,6 +392,7 @@ export function mysqlSend(client: MySQLPool | MySQLConnection): Send {
       Buffer.from
     ),
     "mysql",
-    "mysql"
+    "mysql",
+    client
   );
 }

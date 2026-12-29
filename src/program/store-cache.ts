@@ -5,6 +5,7 @@
  * Pure leaf module: zero Node/ORM dependencies.
  */
 import { ProgramError } from "./error";
+import { sendTargetOf } from "./send";
 import { utf8Bytes } from "./store-sql";
 import type { PlanBody, Send } from "./types";
 
@@ -54,10 +55,15 @@ function createDeferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
+interface CacheSlot {
+  readonly space: string;
+  readonly entry: CachedPlanEntry;
+}
+
 interface CacheInternal {
   readonly maxBytes: number;
   readonly maxEntries: number;
-  readonly entries: Map<string, CachedPlanEntry>;
+  readonly entries: Map<string, CacheSlot>;
   readonly partitionGens: Map<string, number>;
   readonly inFlight: Map<string, Promise<CachedPlanEntry | undefined>>;
   totalBytes: number;
@@ -66,16 +72,22 @@ interface CacheInternal {
 }
 
 const internals = new WeakMap<ProgramCache, CacheInternal>();
-const sendIds = new WeakMap<Send, number>();
-let nextSendId = 1;
+const handleIds = new WeakMap<object, number>();
+let nextHandleId = 1;
 
-/** Stable per-`Send` identity used when `scope === ""` so distinct databases never collide. */
-export function isolationKeyFor(send: Send, scope: string): string {
-  if (scope.length > 0) return "scope";
-  let id = sendIds.get(send);
+/**
+ * Stable database identity for every cache partition.
+ * Explicit `database` opts distinct senders into sharing a cache partition;
+ * otherwise identity follows the underlying client handle (or `send` function)
+ * so distinct databases never share compiled SQL even under the same `scope`.
+ */
+export function isolationKeyFor(send: Send, database?: string): string {
+  if (database !== undefined) return `db:${database}`;
+  const key = sendTargetOf(send)?.backing ?? send;
+  let id = handleIds.get(key);
   if (id === undefined) {
-    id = nextSendId++;
-    sendIds.set(send, id);
+    id = nextHandleId++;
+    handleIds.set(key, id);
   }
   return `send:${id}`;
 }
@@ -147,98 +159,93 @@ function stateOf(cache: ProgramCache): CacheInternal {
   return state;
 }
 
-const entryKey = (partition: string, hash: string): string =>
-  JSON.stringify([partition, hash]);
+const entryKey = (space: string, view: string, hash: string): string =>
+  JSON.stringify([space, view, hash]);
 
 const flightKey = (
-  partition: string,
+  space: string,
+  view: string,
   gen: number,
   loaderId: number,
   hash: string
-): string => JSON.stringify([partition, gen, loaderId, hash]);
+): string => JSON.stringify([space, view, gen, loaderId, hash]);
 
-export function cachePartitionGen(
-  cache: ProgramCache,
-  partition: string
-): number {
+export function cachePartitionGen(cache: ProgramCache, space: string): number {
   const state = stateOf(cache);
-  return state.partitionGens.get(partition) ?? state.floorGen;
+  return state.partitionGens.get(space) ?? state.floorGen;
 }
 
 export function cacheGet<TMeta = unknown>(
   cache: ProgramCache,
-  partition: string,
+  space: string,
+  view: string,
   hash: string
 ): CachedPlanEntry<TMeta> | undefined {
   const state = stateOf(cache);
-  const key = entryKey(partition, hash);
+  const key = entryKey(space, view, hash);
   const found = state.entries.get(key);
   if (!found) return undefined;
   // Refresh LRU recency
   state.entries.delete(key);
   state.entries.set(key, found);
-  return found as CachedPlanEntry<TMeta>;
+  return found.entry as CachedPlanEntry<TMeta>;
 }
 
 export function cacheSet(
   cache: ProgramCache,
-  partition: string,
+  space: string,
+  view: string,
   entry: CachedPlanEntry,
   expectedGen: number
 ): void {
   const state = stateOf(cache);
-  if (cachePartitionGen(cache, partition) !== expectedGen) return;
+  if (cachePartitionGen(cache, space) !== expectedGen) return;
   if (entry.bytes > state.maxBytes) return;
 
-  const key = entryKey(partition, entry.hash);
+  const key = entryKey(space, view, entry.hash);
   const existing = state.entries.get(key);
   if (existing) {
-    state.totalBytes -= existing.bytes;
+    state.totalBytes -= existing.entry.bytes;
     state.entries.delete(key);
   }
   while (
     state.entries.size >= state.maxEntries ||
     state.totalBytes + entry.bytes > state.maxBytes
   ) {
-    const [oldKey, oldEntry] = state.entries.entries().next().value!;
+    const [oldKey, oldSlot] = state.entries.entries().next().value!;
     state.entries.delete(oldKey);
-    state.totalBytes -= oldEntry.bytes;
+    state.totalBytes -= oldSlot.entry.bytes;
   }
-  state.entries.set(key, entry);
+  state.entries.set(key, { space, entry });
   state.totalBytes += entry.bytes;
 }
 
-/** Evicts specific hashes (or all entries of `partition`) and bumps the partition generation. */
+/**
+ * Evicts specific hashes (or all entries) across every revision/view within `space`
+ * and bumps `space`'s generation without touching other databases, tables, or scopes.
+ */
 export function cacheEvict(
   cache: ProgramCache,
-  partition: string,
+  space: string,
   hashes?: readonly string[]
 ): number {
   const state = stateOf(cache);
   const nextGen = state.nextGen++;
-  state.partitionGens.delete(partition);
-  state.partitionGens.set(partition, nextGen);
+  state.partitionGens.delete(space);
+  state.partitionGens.set(space, nextGen);
   while (state.partitionGens.size > state.maxEntries) {
-    const [oldPartition, oldGen] = state.partitionGens.entries().next().value!;
-    state.partitionGens.delete(oldPartition);
+    const [oldSpace, oldGen] = state.partitionGens.entries().next().value!;
+    state.partitionGens.delete(oldSpace);
     state.floorGen = Math.max(state.floorGen, oldGen);
   }
-  if (hashes !== undefined) {
-    for (const hash of hashes) {
-      const key = entryKey(partition, hash);
-      const found = state.entries.get(key);
-      if (found) {
-        state.entries.delete(key);
-        state.totalBytes -= found.bytes;
-      }
-    }
-    return nextGen;
-  }
-  const prefix = `${JSON.stringify([partition, ""])}`.slice(0, -3);
-  for (const [key, entry] of state.entries) {
-    if (key.startsWith(prefix)) {
+  const hashSet = hashes !== undefined ? new Set(hashes) : undefined;
+  for (const [key, slot] of state.entries) {
+    if (
+      slot.space === space &&
+      (hashSet === undefined || hashSet.has(slot.entry.hash))
+    ) {
       state.entries.delete(key);
-      state.totalBytes -= entry.bytes;
+      state.totalBytes -= slot.entry.bytes;
     }
   }
   return nextGen;
@@ -246,12 +253,13 @@ export function cacheEvict(
 
 /**
  * Resolves `hashes` through `cache` with generation-keyed per-key singleflight.
- * Any hash already in-flight for `(partition, currentGen, loaderId)` is joined;
+ * Any hash already in-flight for `(space, view, currentGen, loaderId)` is joined;
  * all remaining misses are batched into a single `loadBatch(missing)` call.
  */
 export async function cacheResolveMany<TMeta = unknown>(
   cache: ProgramCache,
-  partition: string,
+  space: string,
+  view: string,
   loaderId: number,
   hashes: readonly string[],
   loadBatch: (
@@ -261,7 +269,7 @@ export async function cacheResolveMany<TMeta = unknown>(
   const state = stateOf(cache);
   const unique = [...new Set(hashes)];
   const result = new Map<string, CachedPlanEntry<TMeta>>();
-  const gen = cachePartitionGen(cache, partition);
+  const gen = cachePartitionGen(cache, space);
   const joinFlights: {
     readonly hash: string;
     readonly promise: Promise<CachedPlanEntry | undefined>;
@@ -276,12 +284,12 @@ export async function cacheResolveMany<TMeta = unknown>(
   >();
 
   for (const hash of unique) {
-    const hit = cacheGet<TMeta>(cache, partition, hash);
+    const hit = cacheGet<TMeta>(cache, space, view, hash);
     if (hit) {
       result.set(hash, hit);
       continue;
     }
-    const fKey = flightKey(partition, gen, loaderId, hash);
+    const fKey = flightKey(space, view, gen, loaderId, hash);
     const active = state.inFlight.get(fKey);
     if (active) {
       joinFlights.push({ hash, promise: active });
@@ -301,7 +309,7 @@ export async function cacheResolveMany<TMeta = unknown>(
       for (const hash of toLoad) {
         const entry = loaded.get(hash);
         if (entry) {
-          cacheSet(cache, partition, entry, gen);
+          cacheSet(cache, space, view, entry, gen);
           result.set(hash, entry);
         }
         owned.get(hash)!.deferred.resolve(entry);

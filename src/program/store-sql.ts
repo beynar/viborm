@@ -135,7 +135,10 @@ export function ddlQueries(
       params: [],
     },
     {
-      sql: `CREATE INDEX IF NOT EXISTS ${idx} ON ${qt} ("scope", "revision")`,
+      sql:
+        dialect === "sqlite"
+          ? `CREATE INDEX IF NOT EXISTS ${qualifyTable(dialect, storeIndexName(table), schema)} ON ${quoteIdent(dialect, table)} ("scope", "revision")`
+          : `CREATE INDEX IF NOT EXISTS ${idx} ON ${qt} ("scope", "revision")`,
       params: [],
     },
   ];

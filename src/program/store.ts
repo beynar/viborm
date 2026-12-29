@@ -15,6 +15,7 @@ import { taggedSend } from "./send";
 import {
   markMissingStoreTable,
   PROGRAM_STORE_TABLE,
+  quoteIdent,
   validateIdentifier,
 } from "./store-sql";
 import { type StoredOptions, type StoreManagement, stored } from "./stored";
@@ -51,8 +52,12 @@ function tableExistsQuery(
   schema?: string
 ): SendQuery {
   if (dialect === "sqlite") {
+    const master =
+      schema !== undefined
+        ? `${quoteIdent(dialect, schema)}.sqlite_master`
+        : "sqlite_master";
     return {
-      sql: "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?",
+      sql: `SELECT 1 AS found FROM ${master} WHERE type = 'table' AND name = ?`,
       params: [table],
     };
   }
@@ -81,6 +86,8 @@ function tableExistsQuery(
 export interface ProgramStoreOptions {
   /** Logical scope isolating rows and HKDF encryption key (default `""`). */
   readonly scope?: string;
+  /** Explicit database identity shared with `stored()` runners using a shared `ProgramCache`. */
+  readonly database?: string;
   /** Secret key enabling native Web Crypto HKDF-SHA-256 + AES-256-GCM encryption with AAD binding. */
   readonly secret?: string | Uint8Array;
   /** Optional default revision tag written by `save` / `saveMany`. */
@@ -101,6 +108,22 @@ export interface ProgramStore<
   readonly define: BoundDefine<TDb>;
   /** Client this store publishes from. */
   readonly client: TDb;
+  /** Underlying tagged `Send` backed by this client's driver, directly usable with `stored(s.send, ...)`. */
+  readonly send: Send;
+}
+
+const driverIdentities = new WeakMap<object, object>();
+
+function backingIdentityFor(driver: AnyDriver): object {
+  const existing = driverIdentities.get(driver);
+  if (existing) return existing;
+  const raw: unknown = Reflect.get(driver, "client");
+  const backing =
+    raw !== null && (typeof raw === "object" || typeof raw === "function")
+      ? raw
+      : driver;
+  driverIdentities.set(driver, backing);
+  return backing;
 }
 
 /**
@@ -149,10 +172,12 @@ export function store<
       }
     },
     dialect,
-    target
+    target,
+    backingIdentityFor(driver)
   );
   const runner = stored<Record<string, never>, TMeta>(send, {
     scope: options.scope,
+    database: options.database,
     secret: options.secret,
     revision: options.revision,
     cache: options.cache ?? false,
@@ -169,6 +194,7 @@ export function store<
 
   return {
     client,
+    send,
     define: boundDefine,
     ensureTable: runner.ensureTable,
     save: runner.save,

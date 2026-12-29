@@ -672,6 +672,42 @@ describe("conditional PG vector restore, rollback safety, and sender compatibili
     expect(isProgramError(legacyCteErr)).toBe(true);
     expect(legacyCteErr.code).toBe("UNSUPPORTED_OPERATION");
 
+    // Legacy v2 conditional READ (`when(flag, () => count())`) batched with decoder-only required read succeeds!
+    const legacyCondRead: Plan = {
+      ...define(
+        sqliteDb,
+        { input: { active: "boolean" } },
+        ({ db, input, when }) => when(input.active, () => db.account.count())
+      ).plan,
+      v: 2,
+    };
+    expect(
+      await runMany(sqliteSender, [
+        [legacyCondRead, { active: true }],
+        [legacyReq, { id: "r1" }],
+      ])
+    ).toEqual([1, { id: "r1" }]);
+
+    // Legacy v2 conditional WRITE (`when(flag, () => deleteMany())`) is still conservatively classified as write!
+    const legacyCondWrite: Plan = {
+      ...define(
+        sqliteDb,
+        { input: { drop: "boolean" } },
+        ({ db, input, when }) =>
+          when(input.drop, () =>
+            db.account.deleteMany({ where: { id: "never" } })
+          )
+      ).plan,
+      v: 2,
+      writes: undefined,
+    };
+    const legacyCondWriteErr = await runMany(sqliteSender, [
+      [legacyCondWrite, { drop: false }],
+      [legacyReq, { id: "r1" }],
+    ]).catch((e) => e);
+    expect(isProgramError(legacyCondWriteErr)).toBe(true);
+    expect(legacyCondWriteErr.code).toBe("UNSUPPORTED_OPERATION");
+
     // Legacy v2 shapes with arms, row, record, tuple, cases + write refusal (covers run.ts:216-225)
     for (const answer of [
       {

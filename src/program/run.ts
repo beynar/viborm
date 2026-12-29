@@ -193,11 +193,13 @@ function assertSenderCompatible(send: Send, target: ProgramTarget): void {
     unsupported("D1 sender requires a plan compiled for target 'd1'.");
 }
 
+const isLegacyReadOnlySql = (fragments: readonly Fragment[]): boolean =>
+  typeof fragments[0] === "string" && LEGACY_SELECT_START.test(fragments[0]);
+
 function isLegacyReadOnly(plan: Plan): boolean {
   return plan.statements.every((st) => {
-    if (!Array.isArray(st) || st.length === 0) return false;
-    const first = st[0];
-    return typeof first === "string" && LEGACY_SELECT_START.test(first);
+    if (Array.isArray(st)) return isLegacyReadOnlySql(st);
+    return "s" in st && isLegacyReadOnlySql(st.s);
   });
 }
 

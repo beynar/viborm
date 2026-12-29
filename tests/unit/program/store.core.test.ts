@@ -845,8 +845,8 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
       contentHash: "a".repeat(64),
       bytes: 512,
     };
-    cacheSet(twoPartCache, "p-ow", fakeEntry, gen);
-    cacheSet(twoPartCache, "p-ow", { ...fakeEntry, bytes: 600 }, gen);
+    cacheSet(twoPartCache, "p-ow", "v", fakeEntry, gen);
+    cacheSet(twoPartCache, "p-ow", "v", { ...fakeEntry, bytes: 600 }, gen);
     expect(twoPartCache.bytes).toBe(600);
 
     // 2. store-codec edge cases: canonicalJson undefined handling, empty secret, Uint8Array secret, malformed encrypted & plaintext envelopes
@@ -1787,6 +1787,7 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
     cacheSet(
       tiny,
       "part-A",
+      "v",
       {
         hash: "h",
         plan: countAll.plan,
@@ -1868,6 +1869,258 @@ describe("database-isolated LRU cache, generation-keyed singleflight, onMiss, an
       );
     } finally {
       sdRaw.close();
+    }
+  });
+
+  test("Devin PR #287 regressions: DB cache isolation, cross-revision invalidation, input-change reload, and qualified SQLite schema", async () => {
+    // 1) Two distinct SQLite databases using the SAME explicit scope & shared cache NEVER cross boundaries!
+    const rawA = new Database(":memory:");
+    const rawB = new Database(":memory:");
+    try {
+      const dbA = createClient({
+        schema: { item },
+        driver: new SQLite3Driver({ client: rawA }),
+      });
+      const dbB = createClient({
+        schema: { item },
+        driver: new SQLite3Driver({ client: rawB }),
+      });
+      await syncLiveSchema(dbA);
+      await syncLiveSchema(dbB);
+      await dbA.item.create({ data: { id: "a1", title: "keep-a", qty: 10 } });
+      await dbB.item.create({ data: { id: "b1", title: "keep-b", qty: 20 } });
+
+      const progA = define(dbA, ({ db }) =>
+        db.item.findMany({ where: { qty: 10 }, select: { id: true } })
+      );
+      const progB = define(dbB, ({ db }) =>
+        db.item.findMany({ where: { qty: 20 }, select: { id: true } })
+      );
+      const sharedCache = programCache();
+      const sA = store(dbA, { scope: "default-org", cache: sharedCache });
+      const sB = store(dbB, { scope: "default-org", cache: sharedCache });
+      await sA.save("archive", progA);
+      await sB.save("archive", progB);
+
+      const rA = stored<{ archive: typeof progA }>(sqliteSend(rawA), {
+        scope: "default-org",
+        cache: sharedCache,
+      });
+      const rB = stored<{ archive: typeof progB }>(sqliteSend(rawB), {
+        scope: "default-org",
+        cache: sharedCache,
+      });
+      // Warm DB A first, then execute on DB B: DB B MUST run its own plan (qty = 20), NOT DB A's (qty = 10)!
+      expect(await rA.exec("archive")).toEqual([{ id: "a1" }]);
+      expect(await rB.exec("archive")).toEqual([{ id: "b1" }]);
+
+      // 2) Default scope ("") + store(db, { cache }) publishing invalidates runners sharing the same cache
+      //    — both via matching underlying handle (`sqliteSend(rawA)`), via `s.send`, AND across different revisions!
+      const defCache = programCache();
+      const pubDef = store(dbA, { cache: defCache });
+      const pubV2 = store(dbA, { cache: defCache, revision: "v2" });
+      const runDef = stored<{ k: typeof progA }>(sqliteSend(rawA), {
+        cache: defCache,
+      });
+      const runViaStoreSend = stored<{ k: typeof progA }>(pubDef.send, {
+        cache: defCache,
+        revision: "v1",
+      });
+      // Unrelated DB B runner on same shared cache must NEVER be evicted by DB A writes
+      const runOtherDb = stored<{ k: typeof progB }>(sqliteSend(rawB), {
+        cache: defCache,
+      });
+      await store(dbB, { cache: defCache }).save("k", progB);
+      expect(await runOtherDb.exec("k")).toEqual([{ id: "b1" }]);
+
+      const progA1 = define(dbA, ({ db }) =>
+        db.item.findMany({ where: { qty: 10 }, select: { id: true } })
+      );
+      const progA2 = define(dbA, ({ db }) =>
+        db.item.findMany({ where: { qty: 99 }, select: { id: true } })
+      );
+      await pubDef.save("k", progA1, { revision: "v1" });
+      expect(await runDef.exec("k")).toEqual([{ id: "a1" }]);
+      expect(await runViaStoreSend.exec("k")).toEqual([{ id: "a1" }]);
+      const sizeBeforeOverwrite = defCache.size;
+      expect(sizeBeforeOverwrite).toBe(3);
+
+      // Overwriting via publisher with different revision ("v2") evicts BOTH default-rev & v1 runners on DB A,
+      // while leaving DB B's cached entry intact!
+      await pubV2.save("k", progA2);
+      expect(defCache.size).toBe(1); // Only DB B remains cached!
+      expect(await runDef.exec("k")).toEqual([]);
+      expect(await runViaStoreSend.exec("k")).toEqual([]);
+
+      // Explicit `database` option lets distinct custom senders share a cache partition cleanly
+      const explicitCache = programCache();
+      const sSend1 = sqliteSend(rawA);
+      const custom1: Send = (batch) => sSend1(batch);
+      const custom2: Send = (batch) => sSend1(batch);
+      const rExp1 = stored<{ k: typeof progA2 }>(custom1, {
+        dialect: "sqlite",
+        database: "db-a-explicit",
+        cache: explicitCache,
+      });
+      let custom2Calls = 0;
+      const rExp2 = stored<{ k: typeof progA2 }>(
+        (batch) => {
+          custom2Calls++;
+          return custom2(batch);
+        },
+        {
+          dialect: "sqlite",
+          database: "db-a-explicit",
+          cache: explicitCache,
+        }
+      );
+      expect(await rExp1.resolve("k")).toBeDefined();
+      expect(await rExp2.resolve("k")).toBeDefined();
+      expect(custom2Calls).toBe(0); // Shared cache hit via explicit `database`!
+      expect(() =>
+        stored(custom1, { dialect: "sqlite", database: "" })
+      ).toThrow(ProgramError);
+
+      // Driver without pre-existing `.client` falls back stably to driver identity on repeated store() calls
+      const lazyDriver = new SQLite3Driver();
+      const lazyClient = createClient({ schema: { item }, driver: lazyDriver });
+      try {
+        const sLazy1 = store(lazyClient);
+        const sLazy2 = store(lazyClient);
+        expect(typeof sLazy1.send).toBe("function");
+        expect(typeof sLazy2.send).toBe("function");
+      } finally {
+        await lazyClient.$disconnect();
+      }
+
+      // 3) Input changes under `verifyActive: true` reload from DB without invoking `onMiss`, retry once,
+      //    and preserve original `INVALID_INPUT` when the DB plan has NOT changed!
+      const progById = define(
+        dbA,
+        { input: { id: "string" } },
+        ({ db, input }) =>
+          db.item.findUnique({ where: { id: input.id }, select: { id: true } })
+      );
+      const progByTitle = define(
+        dbA,
+        { input: { title: "string" } },
+        ({ db, input }) =>
+          db.item.findMany({
+            where: { title: input.title },
+            select: { id: true },
+          })
+      );
+      const reloadCache = programCache();
+      const pubReload = store(dbA, { scope: "reload-input" });
+      await pubReload.save("lookup", progById, { revision: "v1" });
+
+      let missCount = 0;
+      const staleEvents: string[][] = [];
+      const reloadRunner = stored<{ lookup: typeof progByTitle }>(
+        sqliteSend(rawA),
+        {
+          scope: "reload-input",
+          cache: reloadCache,
+          verifyActive: true,
+          onMiss: () => {
+            missCount++;
+            return {};
+          },
+          onStale: ({ hashes }) => {
+            staleEvents.push([...hashes]);
+          },
+        }
+      );
+      // Warm cache with `{ id }` plan
+      expect(await reloadRunner.exec("lookup", { id: "a1" } as never)).toEqual({
+        id: "a1",
+      });
+      // Genuine invalid input while DB plan is unchanged: preserves INVALID_INPUT, NO onMiss, NO onStale
+      const badErr = await reloadRunner
+        .exec("lookup", { title: "keep-a" })
+        .catch((e) => e);
+      expect(isProgramError(badErr)).toBe(true);
+      if (isProgramError(badErr)) expect(badErr.code).toBe("INVALID_INPUT");
+      expect(missCount).toBe(0);
+      expect(staleEvents).toHaveLength(0);
+
+      // Now deploy replacement plan taking `{ title }` (without sharing cache with publisher)
+      await pubReload.save("lookup", progByTitle, { revision: "v2" });
+      expect(await reloadRunner.exec("lookup", { title: "keep-a" })).toEqual([
+        { id: "a1" },
+      ]);
+      expect(missCount).toBe(0);
+      expect(staleEvents).toEqual([["lookup"]]);
+
+      // Deleted plan while cached + invalid input -> reloads, sees missing, throws PLAN_NOT_FOUND without onMiss
+      await pubReload.delete("lookup");
+      const deletedErr = await reloadRunner
+        .exec("lookup", { id: "a1" } as never)
+        .catch((e) => e);
+      expect(isProgramError(deletedErr)).toBe(true);
+      if (isProgramError(deletedErr))
+        expect(deletedErr.code).toBe("PLAN_NOT_FOUND");
+      expect(missCount).toBe(0);
+
+      // Concurrent cache eviction during pre-dispatch INVALID_INPUT reload falls through safely to attempt=1
+      await pubReload.save("lookup", progById, { revision: "v3" });
+      const raceCache = programCache();
+      const baseSendA = sqliteSend(rawA);
+      let triggerConcurrentEvict = false;
+      const raceRunner = stored<{ lookup: typeof progByTitle }>(
+        async (batch) => {
+          const out = await baseSendA(batch);
+          if (triggerConcurrentEvict) {
+            triggerConcurrentEvict = false;
+            raceRunner.evict("lookup");
+          }
+          return out;
+        },
+        {
+          dialect: "sqlite",
+          scope: "reload-input",
+          cache: raceCache,
+          verifyActive: true,
+        }
+      );
+      expect(await raceRunner.exec("lookup", { id: "a1" } as never)).toEqual({
+        id: "a1",
+      });
+      await pubReload.save("lookup", progByTitle, { revision: "v4" });
+      triggerConcurrentEvict = true;
+      expect(await raceRunner.exec("lookup", { title: "keep-a" })).toEqual([
+        { id: "a1" },
+      ]);
+
+      // 4) Qualified SQLite store (`schema: "main"`) bootstraps `CREATE INDEX` cleanly and probes `main.sqlite_master`!
+      const qualRaw = new Database(":memory:");
+      try {
+        const qualDb = createClient({
+          schema: { item },
+          driver: new SQLite3Driver({ client: qualRaw }),
+        });
+        await syncLiveSchema(qualDb);
+        await qualDb.item.create({
+          data: { id: "q1", title: "qualified", qty: 1 },
+        });
+        const qualProg = define(qualDb, ({ db }) =>
+          db.item.findMany({ select: { id: true } })
+        );
+        const qualStore = store(qualDb, { schema: "main" });
+        // Trigger tableExistsQuery on main.sqlite_master before table exists
+        expect(await qualStore.list()).toEqual([]);
+        await qualStore.save("all", qualProg);
+        const qualRunner = stored<{ all: typeof qualProg }>(
+          sqliteSend(qualRaw),
+          { schema: "main" }
+        );
+        expect(await qualRunner.exec("all")).toEqual([{ id: "q1" }]);
+      } finally {
+        qualRaw.close();
+      }
+    } finally {
+      rawA.close();
+      rawB.close();
     }
   });
 });

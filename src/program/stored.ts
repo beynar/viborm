@@ -162,6 +162,8 @@ export interface StoredStaleInfo {
 export interface StoredOptions<TMeta = unknown> {
   /** Logical scope isolating rows, LRU cache partition, and HKDF encryption key (default `""`). */
   readonly scope?: string;
+  /** Explicit database identity shared across publishers and runners sharing one `ProgramCache`. */
+  readonly database?: string;
   /** Secret key enabling native Web Crypto HKDF-SHA-256 + AES-256-GCM encryption with AAD binding. */
   readonly secret?: string | Uint8Array;
   /** In-memory LRU + singleflight cache (default: per-runner 8 MiB LRU; pass shared `programCache()` or `false`). */
@@ -501,6 +503,15 @@ export function stored<
     MAX_SCOPE_BYTES,
     true
   );
+  const database =
+    options.database !== undefined
+      ? validateStoreKey(
+          options.database,
+          "options.database",
+          MAX_SCOPE_BYTES,
+          false
+        )
+      : undefined;
   const defaultRevision =
     options.revision !== undefined
       ? validateStoreKey(
@@ -522,34 +533,34 @@ export function stored<
 
   const cache: ProgramCache | undefined =
     options.cache === false ? undefined : (options.cache ?? programCache());
-  const isolation = isolationKeyFor(send, scope);
+  const isolation = isolationKeyFor(send, database);
   const loaderId = loaderIdFor(options.onMiss);
   const qtable = qualifyTable(dialect, table, schema);
   const ddl = ddlQueries(dialect, table, schema);
+  const storeSpace = JSON.stringify([
+    isolation,
+    dialect,
+    table,
+    schema ?? "",
+    scope,
+  ]);
 
-  let cachedPartition: string | undefined;
-  const getPartition = async (): Promise<string> => {
-    if (cachedPartition !== undefined) return cachedPartition;
+  let cachedView: string | undefined;
+  const getView = async (): Promise<string> => {
+    if (cachedView !== undefined) return cachedView;
     const mat = await getMaterial();
     const keyId = mat ? mat.keyId : "plain";
-    cachedPartition = JSON.stringify([
-      isolation,
+    cachedView = JSON.stringify([
       expectedTarget ?? dialect,
-      table,
-      schema ?? "",
-      scope,
       defaultRevision ?? "",
       keyId,
     ]);
-    return cachedPartition;
+    return cachedView;
   };
 
-  const evictSyncOrAsync = async (
-    hashes?: readonly string[]
-  ): Promise<void> => {
+  const evictCache = (hashes?: readonly string[]): void => {
     if (!cache) return;
-    const partition = await getPartition();
-    cacheEvict(cache, partition, hashes);
+    cacheEvict(cache, storeSpace, hashes);
   };
 
   let bootstrapped = false;
@@ -802,21 +813,23 @@ export function stored<
     );
     if (valid.length === 0) return new Map();
     if (!cache || bypassCache) {
-      const partition = cache ? await getPartition() : undefined;
-      const startGen =
-        cache && partition !== undefined
-          ? cachePartitionGen(cache, partition)
-          : 0;
+      const startGen = cache ? cachePartitionGen(cache, storeSpace) : 0;
       const loaded = await loadFromDb(valid, !bypassCache);
-      if (cache && partition !== undefined) {
+      if (cache) {
+        const view = await getView();
         for (const entry of loaded.values())
-          cacheSet(cache, partition, entry, startGen);
+          cacheSet(cache, storeSpace, view, entry, startGen);
       }
       return loaded;
     }
-    const partition = await getPartition();
-    return cacheResolveMany<TMeta>(cache, partition, loaderId, valid, (miss) =>
-      loadFromDb(miss, true)
+    const view = await getView();
+    return cacheResolveMany<TMeta>(
+      cache,
+      storeSpace,
+      view,
+      loaderId,
+      valid,
+      (miss) => loadFromDb(miss, true)
     );
   };
 
@@ -847,8 +860,11 @@ export function stored<
     const effectiveVerifyActive =
       callOptions?.verifyActive ?? options.verifyActive ?? false;
 
+    let overrideResolved: Map<string, CachedPlanEntry<TMeta>> | undefined;
     for (let attempt = 0; ; attempt++) {
-      const resolvedMap = await resolveEntries(uniqueHashes, attempt > 0);
+      const resolvedMap =
+        overrideResolved ?? (await resolveEntries(uniqueHashes, attempt > 0));
+      overrideResolved = undefined;
       const resolvedList = hashes.map((hash) => {
         const found = resolvedMap.get(hash);
         if (!found)
@@ -916,6 +932,36 @@ export function stored<
           dispatchToken
         );
       } catch (error) {
+        if (
+          attempt === 0 &&
+          effectiveVerifyActive &&
+          cache !== undefined &&
+          error instanceof ProgramError &&
+          error.code === "INVALID_INPUT"
+        ) {
+          const beforeGen = cachePartitionGen(cache, storeSpace);
+          const fresh = await loadFromDb(uniqueHashes, false);
+          const changed = uniqueHashes.some((hash) => {
+            const prev = resolvedMap.get(hash)!;
+            const next = fresh.get(hash);
+            return (
+              next === undefined ||
+              next.contentHash !== prev.contentHash ||
+              next.revision !== prev.revision
+            );
+          });
+          if (changed) {
+            if (cachePartitionGen(cache, storeSpace) === beforeGen) {
+              const gen = cacheEvict(cache, storeSpace, uniqueHashes);
+              const view = await getView();
+              for (const entry of fresh.values())
+                cacheSet(cache, storeSpace, view, entry, gen);
+              overrideResolved = fresh;
+            }
+            await options.onStale?.({ hashes: uniqueHashes, error });
+            continue;
+          }
+        }
         const proof =
           error instanceof ProgramError ? guardProofOf(error) : undefined;
         const canRetryGuard =
@@ -928,7 +974,7 @@ export function stored<
         const safeToRetry = !batchWrites || senderInfo !== undefined;
 
         if (attempt === 0 && canRetryGuard && safeToRetry) {
-          await evictSyncOrAsync(uniqueHashes);
+          evictCache(uniqueHashes);
           await options.onStale?.({
             hashes: uniqueHashes,
             error: error as ProgramError,
@@ -961,7 +1007,7 @@ export function stored<
       if (normalized.length === 0) return [];
       const { rows, summaries } = await prepareRows(normalized);
       await executeWrite(upsertManyQueries(dialect, qtable, rows, "replace"));
-      await evictSyncOrAsync(summaries.map((s) => s.hash));
+      evictCache(summaries.map((s) => s.hash));
       return summaries;
     },
 
@@ -979,7 +1025,7 @@ export function stored<
       await executeWrite(
         syncQueries(dialect, table, schema, qtable, scope, rows)
       );
-      await evictSyncOrAsync();
+      evictCache();
       return summaries;
     },
 
@@ -995,11 +1041,11 @@ export function stored<
           const res = await send([
             pruneExceptQuery(dialect, qtable, scope, validRev),
           ]);
-          await evictSyncOrAsync();
+          evictCache();
           return sumRowCounts(res);
         },
-        async () => {
-          await evictSyncOrAsync();
+        () => {
+          evictCache();
           return 0;
         }
       );
@@ -1018,11 +1064,11 @@ export function stored<
           const res = await send(
             deleteHashesQueries(dialect, qtable, scope, valid)
           );
-          await evictSyncOrAsync(valid);
+          evictCache(valid);
           return sumRowCounts(res);
         },
-        async () => {
-          await evictSyncOrAsync(valid);
+        () => {
+          evictCache(valid);
           return 0;
         }
       );
@@ -1032,11 +1078,11 @@ export function stored<
       return withMissingTableFallback(
         async () => {
           const res = await send([clearScopeQuery(dialect, qtable, scope)]);
-          await evictSyncOrAsync();
+          evictCache();
           return sumRowCounts(res);
         },
-        async () => {
-          await evictSyncOrAsync();
+        () => {
+          evictCache();
           return 0;
         }
       );
@@ -1087,11 +1133,7 @@ export function stored<
           : Array.isArray(hashes)
             ? hashes
             : [hashes];
-      if (cachedPartition !== undefined) {
-        cacheEvict(cache, cachedPartition, list);
-      } else {
-        evictSyncOrAsync(list);
-      }
+      evictCache(list);
     },
 
     async exec(hash, ...args) {

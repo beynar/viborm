@@ -555,10 +555,13 @@ const [u1, u2] = await runner.many([
 ]);
 ```
 
-- **Isolation by default:** `scope` isolates SQL rows, the shared
-  `programCache()` partition, and the HKDF encryption key in one option. When
-  `scope` is omitted, each `send` function gets its own cache partition so two
-  databases never collide.
+- **Isolation by default:** every `programCache()` partition is keyed by
+  database identity (defaulting to the underlying driver/client handle, or an
+  explicit `database` option when distinct senders target the same database) in
+  addition to `table`, `schema`, and `scope` — so two databases sharing a cache
+  never cross boundaries even with the same `scope`. Publishing via `store()`
+  (or `stored()`) invalidates every cached revision in that store space;
+  `store.send` can also be passed straight to `stored(s.send, { cache })`.
 - **Stale detection & single auto-retry:** with `verifyActive: true` (or a
   declarative `{ check, retryOnStale: true }` guard), VibORM checks the exact
   `(hash, content_hash)` pair at step 0 of the batch. If a deployment
