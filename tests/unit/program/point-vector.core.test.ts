@@ -1152,6 +1152,152 @@ describe("JSON path filter inputs (string_*, lt..gte, array_*)", () => {
     await expect(boundBadNested()).rejects.toThrow();
     expect(nestedVecGetterInvoked).toBe(false);
 
+    // 1) Shared row object between a JSON slot (`meta`) and a vector-bearing `rows` slot:
+    //    must reject the vector getter regardless of key order (`{ meta: row, rows: [row] }`)!
+    const sharedMetaAndRows = define(
+      sqliteDb,
+      {
+        server: {
+          meta: "json",
+          rows: {
+            type: "rows",
+            fields: {
+              id: "string",
+              name: "string",
+              loc: "point",
+              embedding: { type: "vector", dimension: 3 },
+            },
+          },
+        },
+      },
+      ({ db, server, each }) =>
+        db.place.createMany({
+          data: each(server.rows, (r) => ({
+            id: r.id,
+            name: r.name,
+            loc: r.loc,
+            embedding: r.embedding,
+            meta: server.meta,
+          })),
+        })
+    );
+    const sharedRow = {
+      id: "shared-1",
+      name: "Shared",
+      loc: { longitude: 1, latitude: 2 },
+      embedding: badNestedVec,
+    };
+    await expect(
+      sharedMetaAndRows.with({
+        meta: sharedRow as unknown as { a: number },
+        rows: [sharedRow],
+      })()
+    ).rejects.toThrow();
+
+    // 2) Dotted server vector name `"meta.embedding"` must NEVER collide with JSON slot `meta.embedding`!
+    const dottedVsJson = define(
+      sqliteDb,
+      {
+        server: {
+          "meta.embedding": { type: "vector", dimension: 3 },
+          meta: "json",
+        },
+      },
+      ({ db, server }) =>
+        db.place.create({
+          data: {
+            id: "dotted-json-1",
+            name: "Dotted",
+            loc: { longitude: 1, latitude: 2 },
+            embedding: server["meta.embedding"],
+            meta: server.meta,
+          },
+          select: { id: true, meta: true },
+        })
+    );
+    const jsonGetterArr = [1, 2, 3];
+    Object.defineProperty(jsonGetterArr, 1, {
+      get() {
+        return 2;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    expect(
+      await dottedVsJson.with({
+        "meta.embedding": [1, 0, 0],
+        meta: { embedding: jsonGetterArr },
+      })()
+    ).toEqual({ id: "dotted-json-1", meta: { embedding: [1, 2, 3] } });
+
+    // Edge branches of declaration-aware server vector/rows snapshotting:
+    // non-object server, non-array vector/rows, invalid Proxy length, sparse rows, primitive/class row, deleting getter
+    await expect(serverVecProg.with(null as never)()).rejects.toThrow();
+    await expect(
+      serverVecProg.with({ q: "not-array" as never })()
+    ).rejects.toThrow();
+    await expect(
+      serverVecProg.with({
+        q: new Proxy([1, 2, 3], {
+          get(t, p, r) {
+            return p === "length" ? -1 : Reflect.get(t, p, r);
+          },
+        }),
+      })()
+    ).rejects.toThrow();
+    await expect(
+      serverRowsProg.with({ rows: "not-array" as never })()
+    ).rejects.toThrow();
+    await expect(
+      serverRowsProg.with({
+        rows: new Proxy([], {
+          get(t, p, r) {
+            return p === "length" ? -1 : Reflect.get(t, p, r);
+          },
+        }),
+      })()
+    ).rejects.toThrow();
+    await expect(
+      serverRowsProg.with({
+        rows: Object.assign(new Array(2), { 1: null }) as never,
+      })()
+    ).rejects.toThrow();
+    class CustomRow {
+      id = "c";
+    }
+    const delRow: Record<string, unknown> = {};
+    Object.defineProperty(delRow, "a", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        Reflect.deleteProperty(delRow, "b");
+        return 1;
+      },
+    });
+    delRow.b = 2;
+    await expect(
+      serverRowsProg.with({
+        rows: [new CustomRow() as never, delRow as never],
+      })()
+    ).rejects.toThrow();
+    const delServer: Record<string, unknown> = {};
+    Object.defineProperty(delServer, "a", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        Reflect.deleteProperty(delServer, "b");
+        return 1;
+      },
+    });
+    delServer.b = 2;
+    await expect(serverVecProg.with(delServer as never)()).rejects.toThrow();
+    class CustomServer {
+      q = [1, 0, 0];
+    }
+    await expect(
+      serverVecProg.with(new CustomServer() as never)()
+    ).rejects.toThrow();
+
     // Sparse array hole refused
     // biome-ignore lint/suspicious/noSparseArray: intentional sparse array test
     const sparse = [1, , 3] as number[];

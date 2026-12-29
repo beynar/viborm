@@ -763,11 +763,11 @@ export function define(
   // Hashed where it is first read: a program that only runs never is.
   Object.defineProperty(call, "plan", { enumerable: true, get: compile });
   if (!(body.bound || body.scopes || server)) return call;
-  const vectorPaths = vectorServerPaths(given);
+  const vectorSpec = vectorServerSpec(given);
   return Object.assign(call, {
     // Snapshots the bound values once; `run` still refuses any non-object.
     with: (server: Values) => {
-      const fixed = snapshot(server, vectorPaths) as Values;
+      const fixed = snapshotServer(server, vectorSpec) as Values;
       return (input?: Values) => call(input, fixed);
     },
   });
@@ -896,25 +896,135 @@ function cloneRecord(
 }
 
 const INVALID_VALUE = Symbol("invalid");
-const EMPTY_PATHS: ReadonlySet<string> = new Set();
 
-function vectorServerPaths(declared: Declared): ReadonlySet<string> {
-  let paths: Set<string> | undefined;
+/** Top-level server slot names that are vectors (`true`) or `rows` with vector field names. */
+type VectorServerSpec = ReadonlyMap<
+  PropertyKey,
+  true | ReadonlySet<PropertyKey>
+>;
+
+function vectorServerSpec(declared: Declared): VectorServerSpec | undefined {
+  let spec: Map<PropertyKey, true | ReadonlySet<PropertyKey>> | undefined;
   for (const [name, facts] of declared) {
-    if (facts.type === "vector") (paths ??= new Set()).add(name);
-    else if (facts.fields)
-      for (const [fieldName, fieldFacts] of facts.fields)
-        if (fieldFacts.type === "vector")
-          (paths ??= new Set()).add(`${name}.*.${fieldName}`);
+    if (facts.type === "vector") (spec ??= new Map()).set(name, true);
+    else if (facts.fields) {
+      const fields = new Set<PropertyKey>(
+        facts.fields
+          .filter(([, f]) => f.type === "vector")
+          .map(([fieldName]) => fieldName)
+      );
+      if (fields.size > 0) (spec ??= new Map()).set(name, fields);
+    }
   }
-  return paths ?? EMPTY_PATHS;
+  return spec;
+}
+
+/** Snapshots a vector array strictly from own data descriptors without invoking indexed getters. */
+function snapshotVector(value: unknown, copies: Map<unknown, object>): unknown {
+  if (!Array.isArray(value)) return snapshot(value, copies);
+  const len = value.length;
+  if (!isArrayLength(len)) return INVALID_VALUE;
+  const copy: unknown[] = new Array(len);
+  for (let index = 0; index < len; index++) {
+    const desc = Object.getOwnPropertyDescriptor(value, index);
+    if (!desc) continue;
+    if ("value" in desc) copy[index] = desc.value;
+    else
+      Object.defineProperty(copy, index, {
+        get: undefined,
+        enumerable: desc.enumerable,
+        configurable: true,
+      });
+  }
+  return copy;
+}
+
+/** Snapshots a `rows` array whose elements have vector fields, keeping row copies independent of non-vector slots. */
+function snapshotVectorRows(
+  value: unknown,
+  vectorFields: ReadonlySet<PropertyKey>,
+  copies: Map<unknown, object>
+): unknown {
+  if (!Array.isArray(value)) return snapshot(value, copies);
+  const len = value.length;
+  if (!isArrayLength(len)) return INVALID_VALUE;
+  const copy: unknown[] = new Array(len);
+  for (let index = 0; index < len; index++) {
+    if (!Object.hasOwn(value, index)) continue;
+    const row = Reflect.get(value, index);
+    if (
+      row === null ||
+      typeof row !== "object" ||
+      Array.isArray(row) ||
+      isDate(row) ||
+      isUint8Array(row) ||
+      canonicalizeMaterializedDecimal(row) !== undefined
+    ) {
+      copy[index] = snapshot(row, copies);
+      continue;
+    }
+    const rowCopy: Values = Object.create(
+      isPlainPrototype(row) ? null : Object.getPrototypeOf(row)
+    );
+    for (const key of Reflect.ownKeys(row)) {
+      const descriptor = Object.getOwnPropertyDescriptor(row, key);
+      if (!descriptor) continue;
+      const rawVal = Reflect.get(row, key);
+      Object.defineProperty(rowCopy, key, {
+        configurable: true,
+        enumerable: descriptor.enumerable,
+        value: vectorFields.has(key)
+          ? snapshotVector(rawVal, copies)
+          : snapshot(rawVal, copies),
+        writable: true,
+      });
+    }
+    copy[index] = rowCopy;
+  }
+  return copy;
+}
+
+function snapshotServer(
+  server: unknown,
+  spec: VectorServerSpec | undefined
+): unknown {
+  if (
+    !spec ||
+    server === null ||
+    typeof server !== "object" ||
+    Array.isArray(server) ||
+    isDate(server) ||
+    isUint8Array(server)
+  )
+    return snapshot(server);
+  const copies = new Map<unknown, object>();
+  const copy: Values = Object.create(
+    isPlainPrototype(server) ? null : Object.getPrototypeOf(server)
+  );
+  copies.set(server, copy);
+  for (const key of Reflect.ownKeys(server)) {
+    const descriptor = Object.getOwnPropertyDescriptor(server, key);
+    if (!descriptor) continue;
+    const rawVal = Reflect.get(server, key);
+    const slotSpec = spec.get(key);
+    Object.defineProperty(copy, key, {
+      configurable: true,
+      enumerable: descriptor.enumerable,
+      value:
+        slotSpec === true
+          ? snapshotVector(rawVal, copies)
+          : slotSpec
+            ? snapshotVectorRows(rawVal, slotSpec, copies)
+            : snapshot(rawVal, copies),
+      writable: true,
+    });
+  }
+  return copy;
 }
 
 /** A copy of what the server gives, which no later mutation reaches: one of each object, wherever it stands. */
 function snapshot(
   value: unknown,
-  vectorPaths: ReadonlySet<string> = EMPTY_PATHS,
-  path = "",
   copies = new Map<unknown, object>()
 ): unknown {
   if (
@@ -925,36 +1035,17 @@ function snapshot(
     return value;
   if (isDate(value)) return new Date(Date.prototype.getTime.call(value));
   if (isUint8Array(value)) return cloneBytes(value);
-  const strictVector = Array.isArray(value) && vectorPaths.has(path);
-  const known = strictVector ? undefined : copies.get(value);
+  const known = copies.get(value);
   if (known) return known;
   if (Array.isArray(value)) {
     // Only numeric indices are copied, reading length once: sparse holes stay holes and `__proto__` cannot hijack the array.
     const len = value.length;
     if (!isArrayLength(len)) return INVALID_VALUE;
     const copy: unknown[] = new Array(len);
-    if (!strictVector) copies.set(value, copy);
-    const childPath = `${path}.*`;
-    for (let index = 0; index < len; index++) {
-      if (strictVector) {
-        const desc = Object.getOwnPropertyDescriptor(value, index);
-        if (!desc) continue;
-        if ("value" in desc) copy[index] = desc.value;
-        else
-          Object.defineProperty(copy, index, {
-            get: undefined,
-            enumerable: desc.enumerable,
-            configurable: true,
-          });
-      } else if (Object.hasOwn(value, index)) {
-        copy[index] = snapshot(
-          Reflect.get(value, index),
-          vectorPaths,
-          childPath,
-          copies
-        );
-      }
-    }
+    copies.set(value, copy);
+    for (let index = 0; index < len; index++)
+      if (Object.hasOwn(value, index))
+        copy[index] = snapshot(Reflect.get(value, index), copies);
     return copy;
   }
   // Plain and foreign-realm records become null-prototype copies; class
@@ -967,12 +1058,10 @@ function snapshot(
   for (const key of Reflect.ownKeys(value)) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor) continue;
-    const childPath =
-      typeof key === "string" ? (path ? `${path}.${key}` : key) : "";
     Object.defineProperty(copy, key, {
       configurable: true,
       enumerable: descriptor.enumerable,
-      value: snapshot(Reflect.get(value, key), vectorPaths, childPath, copies),
+      value: snapshot(Reflect.get(value, key), copies),
       writable: true,
     });
   }
