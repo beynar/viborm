@@ -37,7 +37,7 @@
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "7.3.1",
-    "@tailwindcss/vite": "4.3.3",
+    "@tailwindcss/vite": "4.3.5",
     "@xyflow/svelte": "1.7.0",
     "entasis": "0.13.2",
     "html-to-image": "1.11.13",
