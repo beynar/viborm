@@ -473,7 +473,7 @@
     "better-auth": "^1.7.29",
     "better-sqlite3": "^12.11.1",
     "drizzle-orm": "^0.45.3",
-    "fast-check": "4.11.0",
+    "fast-check": "4.11.1",
     "mysql2": "^3.14.1",
     "pg": "^8.16.0",
     "pglite-prisma-adapter": "^0.7.2",
