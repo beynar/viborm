@@ -44,7 +44,7 @@
     "sql-formatter": "^15.9.0",
     "sv-router": "0.19.0",
     "svelte": "5.57.2",
-    "svelte-check": "4.7.7",
+    "svelte-check": "4.8.2",
     "tailwindcss": "4.3.3",
     "tsdown": "0.19.0-beta.4",
     "typescript": "5.9.3",
