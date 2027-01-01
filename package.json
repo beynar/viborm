@@ -469,7 +469,7 @@
     "@types/pg": "^8.16.0",
     "@vitest/coverage-v8": "4.1.12",
     "@vitest/ui": "4.1.12",
-    "arktype": "^2.2.3",
+    "arktype": "^3.0.11",
     "better-auth": "^1.7.29",
     "better-sqlite3": "^12.11.1",
     "drizzle-orm": "^0.45.3",
